@@ -2,9 +2,14 @@
 
 **Direct3D for Voile's Linux engine.** Neptune is UTM's Direct3D 11, DXGI and Direct3D 12 driver for Windows guests, which replays every call on the host. This fork adapts it to run in Wine for Linux on macOS, under [voile-lkd](https://github.com/Zagrios/voile-lkd).
 
-## This branch: DLSS through MetalFX
+## This branch: DLSS and frame generation through MetalFX
 
 `ngx-metalfx-bridge` lets a game's DLSS upscale with Apple's MetalFX: `d3d12.dll` exports `NptNgx`, which a stand-in NVIDIA NGX core forwards to D3DMetal's NGX in the x86_64 render server. How it works is in [hd2-dlss-metalfx](https://github.com/Joto3D/hd2-dlss-metalfx). Prebuilt DLLs and render server for Voile v26.3.0-26 are on the [releases page](https://github.com/Joto3D/neptune/releases).
+
+Two opt-in additions, each set in a prefix's environment (for example `user.reg`'s `[Environment]`):
+
+- `NPT_FRAMEGEN=1`: frame generation. On each Direct3D 12 Present that follows a DLSS evaluation, the swapchain asks D3DMetal's frame generator (MetalFX frame interpolation, NGX feature 11) for a frame between the last two, using DLSS's depth, motion vectors and jitter. It shows that frame, then the real one half a frame interval later. That is one generated frame per rendered frame, and about one frame of extra latency.
+- `NPT_FPS_STATS=1` (on with frame generation too): twice a second, `%USERPROFILE%\neptune-fps.txt` gets the frames rendered and shown per second, frame time, 1% low, and DLSS's render and output sizes, for an overlay such as Neptune Control in hd2-dlss-metalfx.
 
 To install them with HellForge for macOS and the NGX core, on an Apple silicon Mac with Obelisk:
 
