@@ -2,6 +2,19 @@
 
 **Direct3D for Voile's Linux engine.** Neptune is UTM's Direct3D 11, DXGI and Direct3D 12 driver for Windows guests, which replays every call on the host. This fork adapts it to run in Wine for Linux on macOS, under [voile-lkd](https://github.com/Zagrios/voile-lkd).
 
+## This branch: DLSS through MetalFX
+
+`ngx-metalfx-bridge` lets a game's DLSS upscale with Apple's MetalFX: `d3d12.dll` exports `NptNgx`, which a stand-in NVIDIA NGX core forwards to D3DMetal's NGX in the x86_64 render server. How it works is in [hd2-dlss-metalfx](https://github.com/Joto3D/hd2-dlss-metalfx). Prebuilt DLLs and render server for Voile v26.3.0-26 are on the [releases page](https://github.com/Joto3D/neptune/releases).
+
+To install them with HellForge for macOS and the NGX core, on an Apple silicon Mac with Obelisk:
+
+```bash
+git clone https://github.com/Joto3D/hd2-dlss-metalfx && cd hd2-dlss-metalfx
+./install.sh
+```
+
+It backs up the files it replaces in Obelisk's development runtime (`Voile/current`); `./install.sh uninstall` restores them. For offline play only: do not use the bridge with games that run Easy Anti-Cheat online.
+
 ## How it works
 
 ```text
