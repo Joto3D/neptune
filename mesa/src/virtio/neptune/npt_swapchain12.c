@@ -89,6 +89,8 @@ typedef int (*PFN_NptFrameGen)(uint32_t op, void *list, void *backbuffer, void *
 #define GSC12_FG_EVALUATE 1u
 #define GSC12_FG_RELEASE  2u
 #define GSC12_FG_INFO     3u
+/* Frame times kept for the 1% low: about 20 s at 50 fps. */
+#define GSC12_STATS_INTERVALS 1024u
 #define GSC12_FG_RESET    0x1u
 /* Per-Present lists for frame generation: one more than the frames the
  * latency ring lets run ahead, so a list is never reset while in flight. */
@@ -149,6 +151,9 @@ struct npt_guest_swapchain12 {
       uint64_t since_ns;
       uint32_t rendered, shown;
       char path[MAX_PATH];
+      uint64_t last_ns;
+      uint32_t intervals_us[GSC12_STATS_INTERVALS]; /* ring of the game's recent frame times */
+      uint32_t interval_next, interval_count;
    } stats;
 };
 
@@ -743,6 +748,13 @@ gsc12_stats_present(struct npt_guest_swapchain12 *s, uint32_t shown)
    const uint64_t now = npt_profile_now_ns();
    s->stats.rendered++;
    s->stats.shown += shown;
+   if (s->stats.last_ns && now - s->stats.last_ns < 1000000000ull) {
+      s->stats.intervals_us[s->stats.interval_next] = (uint32_t)((now - s->stats.last_ns) / 1000u);
+      s->stats.interval_next = (s->stats.interval_next + 1) % GSC12_STATS_INTERVALS;
+      if (s->stats.interval_count < GSC12_STATS_INTERVALS)
+         s->stats.interval_count++;
+   }
+   s->stats.last_ns = now;
    if (!s->stats.since_ns) {
       s->stats.since_ns = now;
       return;
@@ -762,10 +774,29 @@ gsc12_stats_present(struct npt_guest_swapchain12 *s, uint32_t shown)
    if (s->fg.fn || (s->fg.fn = (PFN_NptFrameGen)(void *)GetProcAddress(GetModuleHandleA("d3d12.dll"), "NptFrameGen")))
       s->fg.fn(GSC12_FG_INFO, NULL, render, NULL, NULL, 0, 0, 0);
    const double secs = (double)span / 1e9;
+   /* 1% low: the frame rate of the slowest 1% of the recent frames. */
+   double low1 = 0.0;
+   if (s->stats.interval_count >= 10) {
+      static uint32_t sorted[GSC12_STATS_INTERVALS];
+      const uint32_t n = s->stats.interval_count;
+      memcpy(sorted, s->stats.intervals_us, n * sizeof(uint32_t));
+      const uint32_t worst = n / 100 ? n / 100 : 1;
+      uint64_t sum = 0;
+      for (uint32_t i = 0; i < worst; i++) { /* partial selection of the `worst` longest */
+         uint32_t m = i;
+         for (uint32_t j = i + 1; j < n; j++)
+            if (sorted[j] > sorted[m])
+               m = j;
+         const uint32_t t = sorted[i]; sorted[i] = sorted[m]; sorted[m] = t;
+         sum += sorted[i];
+      }
+      low1 = sum ? 1e6 * worst / (double)sum : 0.0;
+   }
+   const double frametime = s->stats.rendered ? (double)span / 1e6 / s->stats.rendered : 0.0;
    char line[256];
    int len = snprintf(line, sizeof line,
-                      "rendered=%.1f shown=%.1f framegen=%d render=%ux%u output=%ux%u time=%llu\n",
-                      s->stats.rendered / secs, s->stats.shown / secs,
+                      "rendered=%.1f shown=%.1f frametime=%.2f low1=%.1f framegen=%d render=%ux%u output=%ux%u time=%llu\n",
+                      s->stats.rendered / secs, s->stats.shown / secs, frametime, low1,
                       s->fg.ready && !s->fg.failed && s->stats.shown > s->stats.rendered,
                       render[0], render[1], c->desc.Width, c->desc.Height,
                       (unsigned long long)(now / 1000000u));
