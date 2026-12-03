@@ -63,6 +63,9 @@
 #include <stdlib.h>
 #include <windows.h>
 
+#include "util/os_misc.h"
+
+#include "neptune-protocol/npt_protocol_client_id3d12commandallocator.h"
 #include "neptune-protocol/npt_protocol_client_id3d12commandqueue.h"
 #include "neptune-protocol/npt_protocol_client_id3d12device.h"
 #include "neptune-protocol/npt_protocol_client_id3d12fence.h"
@@ -78,6 +81,17 @@
  * pixmaps) can import it.  D3D12 analog of
  * NPT_D3D11_MISC_LINEAR_EXPORT. */
 #define NPT_D3D12_HEAP_FLAG_EXPORT_LINEAR_DMABUF 0x40000000u
+
+/* d3d12.dll's NptFrameGen (npt_ngx.c). */
+typedef int (*PFN_NptFrameGen)(uint32_t op, void *list, void *backbuffer, void *out_interpolated,
+                               void *out_real, uint32_t width, uint32_t height, uint32_t flags);
+#define GSC12_FG_CREATE   0u
+#define GSC12_FG_EVALUATE 1u
+#define GSC12_FG_RELEASE  2u
+#define GSC12_FG_RESET    0x1u
+/* Per-Present lists for frame generation: one more than the frames the
+ * latency ring lets run ahead, so a list is never reset while in flight. */
+#define GSC12_FG_LISTS    (NPT_SC_PRESENT_LATENCY + 1u)
 
 struct npt_guest_swapchain12 {
    struct npt_guest_swapchain_common base;
@@ -109,7 +123,26 @@ struct npt_guest_swapchain12 {
    uint64_t copy_allocator_id;
    void *copy_list[NPT_SC_MAX_SWAP_CHAIN_BUFFERS][NPT_SC_PRESENT_IMAGES];
    uint64_t copy_list_id[NPT_SC_MAX_SWAP_CHAIN_BUFFERS][NPT_SC_PRESENT_IMAGES];
+
+   /* Next present-pool image; two per Present while frame generation runs. */
+   uint32_t image_seq;
+
+   /* Frame generation (NPT_FRAMEGEN=1, see gsc12_fg_present). */
+   struct {
+      bool wanted, failed, ready, reset;
+      PFN_NptFrameGen fn;
+      void *out[2];                  /* interpolated, real (UAV) */
+      uint64_t out_id[2];
+      void *alloc[GSC12_FG_LISTS];
+      uint64_t alloc_id[GSC12_FG_LISTS];
+      void *list[GSC12_FG_LISTS];
+      uint64_t list_id[GSC12_FG_LISTS];
+      uint32_t slot, stale, failures;
+      uint64_t last_present_ns, interval_ns;
+   } fg;
 };
+
+static void gsc12_fg_release(struct npt_guest_swapchain12 *s, struct npt_device *dev);
 
 static inline struct npt_guest_swapchain12 *
 gsc12(void *self)
@@ -348,6 +381,7 @@ gsc12_teardown_wsi(struct npt_guest_swapchain12 *s, bool shutting_down)
    struct npt_guest_swapchain_common *c = &s->base;
    npt_gsc_wsi_quiesce(c, shutting_down);
    if (!shutting_down) {
+      gsc12_fg_release(s, c->com->base.device);
       gsc12_release_copy_lists(s, c->com->base.device);
       npt_gsc_release_pool(c);
    }
@@ -423,6 +457,266 @@ gsc12_GetDevice(void *self, const IID *riid, void **ppDevice)
 }
 
 /* ------------------------------------------------------------------ */
+/* frame generation                                                    */
+/* ------------------------------------------------------------------ */
+
+/* A game with DLSS but no frame generation of its own: each Present first
+ * shows a frame D3DMetal's NGX frame generation (MetalFX frame
+ * interpolation) makes half way between the last frame and this one, from
+ * the depth and motion vectors the game gave DLSS for this frame, then this
+ * frame half a frame interval later.  Opt-in with NPT_FRAMEGEN=1; it adds
+ * about one frame of latency.  Without a DLSS evaluate since the last
+ * Present (DLSS off, menus, loading) the Present goes the usual way. */
+
+static void
+gsc12_fg_release(struct npt_guest_swapchain12 *s, struct npt_device *dev)
+{
+   if (s->fg.ready && s->fg.fn && s->device)
+      s->fg.fn(GSC12_FG_RELEASE, s->device, NULL, NULL, NULL, 0, 0, 0);
+   s->fg.ready = false;
+   for (uint32_t i = 0; i < 2; i++)
+      npt_gsc_release_held(dev, &s->fg.out[i], &s->fg.out_id[i]);
+   for (uint32_t i = 0; i < GSC12_FG_LISTS; i++) {
+      npt_gsc_release_held(dev, &s->fg.list[i], &s->fg.list_id[i]);
+      npt_gsc_release_held(dev, &s->fg.alloc[i], &s->fg.alloc_id[i]);
+   }
+}
+
+static uint32_t
+gsc12_fg_format(uint32_t fmt)
+{
+   /* sRGB formats take no unordered access; the UNORM twin copies the same bits. */
+   switch (fmt) {
+   case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
+   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+   default:                              return fmt;
+   }
+}
+
+static void
+gsc12_fg_fail(struct npt_guest_swapchain12 *s, const char *why)
+{
+   npt_log("guest swapchain12: frame generation off: %s", why);
+   s->fg.failed = true;
+   gsc12_fg_release(s, s->base.com->base.device);
+}
+
+static void
+gsc12_fg_setup(struct npt_guest_swapchain12 *s)
+{
+   struct npt_guest_swapchain_common *c = &s->base;
+   const struct npt_id3d12device_client_vtbl *dv = gsc12_device_vtbl(s);
+
+   if (!s->fg.fn) {
+      HMODULE d3d12 = GetModuleHandleA("d3d12.dll");
+      s->fg.fn = d3d12 ? (PFN_NptFrameGen)(void *)GetProcAddress(d3d12, "NptFrameGen") : NULL;
+      if (!s->fg.fn) {
+         gsc12_fg_fail(s, "d3d12.dll has no NptFrameGen");
+         return;
+      }
+   }
+
+   D3D12_HEAP_PROPERTIES hp;
+   memset(&hp, 0, sizeof(hp));
+   hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+   D3D12_RESOURCE_DESC rd;
+   memset(&rd, 0, sizeof(rd));
+   rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+   rd.Width = c->desc.Width;
+   rd.Height = c->desc.Height;
+   rd.DepthOrArraySize = 1;
+   rd.MipLevels = 1;
+   rd.Format = (DXGI_FORMAT)gsc12_fg_format(c->desc.Format);
+   rd.SampleDesc.Count = 1;
+   rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+   rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+   for (uint32_t i = 0; i < 2; i++) {
+      void *tex = NULL;
+      HRESULT hr = dv->CreateCommittedResource(s->device, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+                                               &NPT_IID_ID3D12Resource, &tex);
+      if (NPT_FAILED(hr) || !tex) {
+         gsc12_fg_fail(s, "output texture");
+         return;
+      }
+      s->fg.out[i] = tex;
+      s->fg.out_id[i] = npt_com_self_id(tex);
+   }
+   for (uint32_t i = 0; i < GSC12_FG_LISTS; i++) {
+      void *alloc = NULL, *list = NULL;
+      HRESULT hr = dv->CreateCommandAllocator(s->device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                              &NPT_IID_ID3D12CommandAllocator, &alloc);
+      if (NPT_FAILED(hr) || !alloc) {
+         gsc12_fg_fail(s, "command allocator");
+         return;
+      }
+      s->fg.alloc[i] = alloc;
+      s->fg.alloc_id[i] = npt_com_self_id(alloc);
+      hr = dv->CreateCommandList(s->device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                 (ID3D12CommandAllocator *)alloc, NULL,
+                                 &NPT_IID_ID3D12GraphicsCommandList, &list);
+      if (NPT_FAILED(hr) || !list) {
+         gsc12_fg_fail(s, "command list");
+         return;
+      }
+      s->fg.list[i] = list;
+      s->fg.list_id[i] = npt_com_self_id(list);
+      const struct npt_id3d12graphicscommandlist_client_vtbl *lv =
+         (const void *)((struct npt_com_base *)list)->lpVtbl;
+      if (i == 0) {
+         /* The feature is made on a command list, as NGX wants; it records nothing. */
+         int r = s->fg.fn(GSC12_FG_CREATE, list, NULL, NULL, NULL, c->desc.Width, c->desc.Height, 0);
+         if (r != 1) {
+            lv->Close(list);
+            npt_log("guest swapchain12: NGX frame generation CreateFeature -> 0x%08x", (unsigned)r);
+            gsc12_fg_fail(s, "CreateFeature failed");
+            return;
+         }
+      }
+      lv->Close(list);
+   }
+   s->fg.ready = true;
+   s->fg.reset = true;
+   npt_log("guest swapchain12: frame generation on, %ux%u fmt=%u", c->desc.Width, c->desc.Height,
+           (unsigned)rd.Format);
+}
+
+static void
+gsc12_fg_barrier(D3D12_RESOURCE_BARRIER *b, void *res, uint32_t before, uint32_t after)
+{
+   memset(b, 0, sizeof(*b));
+   b->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+   b->Transition.pResource = (ID3D12Resource *)res;
+   b->Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+   b->Transition.StateBefore = (D3D12_RESOURCE_STATES)before;
+   b->Transition.StateAfter = (D3D12_RESOURCE_STATES)after;
+}
+
+/* Arms one GPU-done token for the WSI worker; -1 when it could not. */
+static int
+gsc12_fg_arm(struct npt_guest_swapchain12 *s, uint64_t value, uint64_t *token)
+{
+   struct npt_device *dev = s->base.com->base.device;
+   *token = npt_gsc_make_token();
+   int fd = npt_event_arm_token_fd(dev, *token);
+   if (fd < 0) {
+      *token = 0;
+      return -1;
+   }
+   npt_async_ID3D12Fence_SetEventOnCompletion(npt_device_method_ring(dev), s->fence_id, value,
+                                              (HANDLE)(uintptr_t)*token);
+   return fd;
+}
+
+/* Called under present_mutex with the WSI up.  True when it presented. */
+static bool
+gsc12_fg_present(struct npt_guest_swapchain12 *s, UINT SyncInterval)
+{
+   struct npt_guest_swapchain_common *c = &s->base;
+   if (!s->fg.ready) {
+      gsc12_fg_setup(s);
+      if (!s->fg.ready)
+         return false;
+   }
+
+   const uint64_t now = npt_profile_now_ns();
+   if (s->fg.last_present_ns) {
+      const uint64_t dt = now - s->fg.last_present_ns;
+      if (dt < 250000000ull)
+         s->fg.interval_ns = s->fg.interval_ns ? (s->fg.interval_ns * 7 + dt) / 8 : dt;
+   }
+   s->fg.last_present_ns = now;
+
+   const uint32_t k = s->fg.slot % GSC12_FG_LISTS;
+   void *list = s->fg.list[k];
+   const struct npt_id3d12graphicscommandlist_client_vtbl *lv =
+      (const void *)((struct npt_com_base *)list)->lpVtbl;
+   const struct npt_id3d12commandallocator_client_vtbl *av =
+      (const void *)((struct npt_com_base *)s->fg.alloc[k])->lpVtbl;
+   if (NPT_FAILED(av->Reset(s->fg.alloc[k])) ||
+       NPT_FAILED(lv->Reset(list, (ID3D12CommandAllocator *)s->fg.alloc[k], NULL))) {
+      gsc12_fg_fail(s, "command list reset");
+      return false;
+   }
+   s->fg.slot++;
+
+   const uint32_t bb = c->present_count % c->desc.BufferCount;
+   void *backbuffer = s->backbuffer[bb];
+   const bool reset = s->fg.reset;
+   int r = s->fg.fn(GSC12_FG_EVALUATE, list, backbuffer, s->fg.out[0], s->fg.out[1],
+                    c->desc.Width, c->desc.Height, reset ? GSC12_FG_RESET : 0);
+   if (r != 1) {
+      lv->Close(list);
+      if (r != 0 && ++s->fg.failures >= 8)
+         gsc12_fg_fail(s, "EvaluateFeature keeps failing");
+      /* No DLSS this frame: history is stale by the next one that has it. */
+      s->fg.reset = true;
+      return false;
+   }
+   s->fg.reset = false;
+
+   /* The first frame after a reset has nothing to interpolate from: only
+    * the real frame is shown. */
+   const bool show_generated = !reset;
+   const uint32_t img_gen = s->image_seq % NPT_SC_PRESENT_IMAGES;
+   const uint32_t img_real = (s->image_seq + (show_generated ? 1u : 0u)) % NPT_SC_PRESENT_IMAGES;
+   if (show_generated)
+      npt_gsc_reuse_gate(c, img_gen);
+   npt_gsc_reuse_gate(c, img_real);
+
+   D3D12_RESOURCE_BARRIER b[4];
+   uint32_t nb = 0;
+   gsc12_fg_barrier(&b[nb++], backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+   gsc12_fg_barrier(&b[nb++], c->present_tex[img_real], D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST);
+   if (show_generated) {
+      gsc12_fg_barrier(&b[nb++], s->fg.out[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                       D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gsc12_fg_barrier(&b[nb++], c->present_tex[img_gen], D3D12_RESOURCE_STATE_COMMON,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+   }
+   lv->ResourceBarrier(list, nb, b);
+   lv->CopyResource(list, (ID3D12Resource *)c->present_tex[img_real], (ID3D12Resource *)backbuffer);
+   if (show_generated)
+      lv->CopyResource(list, (ID3D12Resource *)c->present_tex[img_gen], (ID3D12Resource *)s->fg.out[0]);
+   for (uint32_t i = 0; i < nb; i++) {
+      const D3D12_RESOURCE_STATES before = b[i].Transition.StateBefore;
+      b[i].Transition.StateBefore = b[i].Transition.StateAfter;
+      b[i].Transition.StateAfter = before;
+   }
+   lv->ResourceBarrier(list, nb, b);
+   if (NPT_FAILED(lv->Close(list))) {
+      gsc12_fg_fail(s, "command list close");
+      return false;
+   }
+   ID3D12CommandList *exec = (ID3D12CommandList *)list;
+   gsc12_queue_vtbl(s)->ExecuteCommandLists(s->queue, 1, &exec);
+
+   const uint64_t value = ++s->fence_value;
+   gsc12_queue_vtbl(s)->Signal(s->queue, (ID3D12Fence *)s->fence, value);
+
+   if (show_generated) {
+      uint64_t token = 0;
+      int fd = gsc12_fg_arm(s, value, &token);
+      atomic_fetch_add(&c->image_inflight[img_gen], 1);
+      npt_gsc_wsi_push_ex(c, img_gen, fd, token, SyncInterval, NPT_GSC_ENTRY_NO_LATENCY_RELEASE, 0);
+   }
+   uint64_t token = 0;
+   int fd = gsc12_fg_arm(s, value, &token);
+   if (fd >= 0)
+      npt_gsc_backpressure_record(c, npt_wine_unixlib_dup(fd));
+   /* Half the measured frame interval after the generated frame. */
+   uint64_t pace = s->fg.interval_ns / 2;
+   pace = pace < 1000000ull ? 1000000ull : pace > 50000000ull ? 50000000ull : pace;
+   atomic_fetch_add(&c->image_inflight[img_real], 1);
+   npt_gsc_wsi_push_ex(c, img_real, fd, token, SyncInterval,
+                       show_generated ? NPT_GSC_ENTRY_PACED : 0, pace);
+
+   s->image_seq += show_generated ? 2u : 1u;
+   return true;
+}
+
+/* ------------------------------------------------------------------ */
 /* Present                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -437,7 +731,7 @@ gsc12_present_common(void *self, UINT SyncInterval, UINT Flags)
 
    if (Flags & NPT_DXGI_PRESENT_TEST)
       return npt_gsc_test_occluded(
-                c, c->present_count % NPT_SC_PRESENT_IMAGES)
+                c, s->image_seq % NPT_SC_PRESENT_IMAGES)
                 ? NPT_DXGI_STATUS_OCCLUDED : NPT_S_OK;
 
    /* Frame-time instrumentation (NPT_DEBUG=present_timing).  t0=entry,
@@ -468,8 +762,13 @@ gsc12_present_common(void *self, UINT SyncInterval, UINT Flags)
    npt_gsc_backpressure_wait(c);
    if (prof) t1 = npt_profile_now_ns();
 
+   if (s->fg.wanted && !s->fg.failed && gsc12_fg_present(s, SyncInterval)) {
+      if (prof) t2 = npt_profile_now_ns();
+      goto presented;
+   }
+
    const uint32_t bb = c->present_count % c->desc.BufferCount;
-   const uint32_t img = c->present_count % NPT_SC_PRESENT_IMAGES;
+   const uint32_t img = s->image_seq++ % NPT_SC_PRESENT_IMAGES;
    npt_gsc_reuse_gate(c, img);
 
    /* Through the queue wrapper's vtbl slot so the ECL override's
@@ -512,6 +811,7 @@ gsc12_present_common(void *self, UINT SyncInterval, UINT Flags)
    atomic_fetch_add(&c->image_inflight[img], 1);
    npt_gsc_wsi_push(c, img, wait_fence_fd, token, SyncInterval);
 
+presented:
    c->present_count++;
    npt_profile_present_marker();
    if (prof) {
@@ -887,6 +1187,12 @@ npt_guest_swapchain12_create(void *queue_unknown,
       npt_com_default_release(device);
       npt_com_default_release(queue);
       return NPT_E_OUTOFMEMORY;
+   }
+   {
+      const char *fg = os_get_option("NPT_FRAMEGEN");
+      s->fg.wanted = fg && fg[0] == '1';
+      if (s->fg.wanted)
+         npt_log("guest swapchain12: frame generation requested (NPT_FRAMEGEN=1)");
    }
 
    /* Not published to any other thread yet; safe to swap the vtbl and

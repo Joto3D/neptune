@@ -7,6 +7,7 @@
  */
 
 #include "npt_swapchain_common.h"
+#include "npt_profile.h"
 
 #if defined(__WINE__)
 
@@ -206,7 +207,8 @@ npt_gsc_wsi_thread(LPVOID arg)
             if (e->token)
                npt_event_release_token(dev, e->token);
             c->wsi_head++;
-            npt_gsc_frame_latency_release(c);
+            if (!(e->flags & NPT_GSC_ENTRY_NO_LATENCY_RELEASE))
+               npt_gsc_frame_latency_release(c);
          }
          mtx_unlock(&c->wsi_mutex);
          break;
@@ -217,16 +219,31 @@ npt_gsc_wsi_thread(LPVOID arg)
       cnd_broadcast(&c->wsi_cond);
       mtx_unlock(&c->wsi_mutex);
 
+      /* A paced entry waits out its share of the frame interval; Sleep
+       * covers most of it, a yield loop the last millisecond. */
+      if ((entry.flags & NPT_GSC_ENTRY_PACED) && c->wsi_last_present_ns) {
+         const uint64_t due = c->wsi_last_present_ns + entry.pace_ns;
+         for (uint64_t now = npt_profile_now_ns(); now < due; now = npt_profile_now_ns()) {
+            const uint64_t left_ms = (due - now) / 1000000u;
+            if (left_ms > 1)
+               Sleep((DWORD)(left_ms - 1));
+            else
+               SwitchToThread();
+         }
+      }
+
       /* Owned by entry now; the backend closes/consumes the fd. */
       npt_renderer_wsi_present(renderer, c->wsi, entry.image_index,
                                entry.wait_fence_fd, entry.sync_interval);
+      c->wsi_last_present_ns = npt_profile_now_ns();
       mtx_lock(&c->wsi_mutex);
       c->wsi_done++;
       cnd_broadcast(&c->wsi_cond);
       mtx_unlock(&c->wsi_mutex);
       if (entry.token)
          npt_event_release_token(dev, entry.token);
-      npt_gsc_frame_latency_release(c);
+      if (!(entry.flags & NPT_GSC_ENTRY_NO_LATENCY_RELEASE))
+         npt_gsc_frame_latency_release(c);
    }
    return 0;
 }
@@ -273,6 +290,14 @@ void
 npt_gsc_wsi_push(struct npt_guest_swapchain_common *c, uint32_t image_index,
                  int wait_fence_fd, uint64_t token, uint32_t sync_interval)
 {
+   npt_gsc_wsi_push_ex(c, image_index, wait_fence_fd, token, sync_interval, 0, 0);
+}
+
+void
+npt_gsc_wsi_push_ex(struct npt_guest_swapchain_common *c, uint32_t image_index,
+                    int wait_fence_fd, uint64_t token, uint32_t sync_interval,
+                    uint32_t flags, uint64_t pace_ns)
+{
    mtx_lock(&c->wsi_mutex);
    /* The latency ring caps in-flight presents below the queue size;
     * blocking here is defensive (resize transitions). */
@@ -284,6 +309,8 @@ npt_gsc_wsi_push(struct npt_guest_swapchain_common *c, uint32_t image_index,
          .wait_fence_fd = wait_fence_fd,
          .token = token,
          .sync_interval = sync_interval,
+         .flags = flags,
+         .pace_ns = pace_ns,
       };
    c->wsi_tail++;
    cnd_signal(&c->wsi_cond);

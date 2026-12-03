@@ -67,7 +67,14 @@ struct npt_gsc_present_entry {
    int      wait_fence_fd;   /* -1 = unfenced; ownership -> worker */
    uint64_t token;           /* event token to release after present */
    uint32_t sync_interval;   /* the Present's SyncInterval */
+   uint32_t flags;           /* NPT_GSC_ENTRY_* */
+   uint64_t pace_ns;         /* NPT_GSC_ENTRY_PACED: this long after the previous present */
 };
+
+/* A generated frame: the latency object advances once per Present, on its real frame. */
+#define NPT_GSC_ENTRY_NO_LATENCY_RELEASE 0x1u
+/* Shown pace_ns after the previous present, so a generated frame and its real frame split the interval. */
+#define NPT_GSC_ENTRY_PACED              0x2u
 
 struct npt_guest_swapchain_common {
    struct npt_com_base *com;
@@ -114,6 +121,9 @@ struct npt_guest_swapchain_common {
    /* Latency ring (dup'd GPU-done fds). */
    int latency_fences[NPT_SC_PRESENT_LATENCY];
    uint32_t latency_count;
+
+   /* When the WSI worker last presented (npt_profile_now_ns), for paced entries. */
+   uint64_t wsi_last_present_ns;
 
    /* Async WSI worker. */
    mtx_t wsi_mutex;
@@ -191,6 +201,11 @@ npt_gsc_release_pool(struct npt_guest_swapchain_common *c);
 void
 npt_gsc_wsi_push(struct npt_guest_swapchain_common *c, uint32_t image_index,
                  int wait_fence_fd, uint64_t token, uint32_t sync_interval);
+/* npt_gsc_wsi_push with NPT_GSC_ENTRY_* flags and a pace for NPT_GSC_ENTRY_PACED. */
+void
+npt_gsc_wsi_push_ex(struct npt_guest_swapchain_common *c, uint32_t image_index,
+                    int wait_fence_fd, uint64_t token, uint32_t sync_interval,
+                    uint32_t flags, uint64_t pace_ns);
 
 /* ------------------------------------------------------------------ */
 /* present helpers                                                     */
