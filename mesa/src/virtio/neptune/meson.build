@@ -154,7 +154,7 @@ if npt_is_windows
 
   libd3d12_npt = shared_library(
     'd3d12',
-    [npt_common_src, files('npt_entry_d3d12.c')],
+    [npt_common_src, files('npt_entry_d3d12.c', 'npt_ngx.c')],
     include_directories : npt_incs,
     dependencies : npt_deps,
     c_args : npt_c_args,

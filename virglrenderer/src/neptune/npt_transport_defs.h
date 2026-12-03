@@ -24,6 +24,7 @@
 #define NPT_TRANSPORT_SUBGROUP_SHARED   4u  /* shared / presentable textures*/
 #define NPT_TRANSPORT_SUBGROUP_EVENT    5u  /* Win32 event bridge           */
 #define NPT_TRANSPORT_SUBGROUP_FEEDBACK 6u  /* shmem feedback (query, fence)*/
+#define NPT_TRANSPORT_SUBGROUP_NGX      7u  /* DLSS via D3DMetal's NGX       */
 
 #define NPT_TRANSPORT_CMD_TYPE(subgroup, method) \
    NPT_CMD_TYPE_TOPLEVEL(NPT_TRANSPORT_GROUP, \
@@ -598,6 +599,66 @@ struct npt_cmd_register_fence_feedback {
     * the host poll calls. */
    uint32_t fence_api;
    uint32_t pad;
+};
+
+/* ====================================================================== */
+/* NGX: DLSS super sampling forwarded to D3DMetal's own NGX (MetalFX)     */
+/* ====================================================================== */
+
+/* A guest NGX core (nvngx.dll) reaches these through d3d12.dll's NptNgx
+ * export. INIT and CREATE reply; EVALUATE and RELEASE are async and go on
+ * the command list's own ring, so the host records them where the game
+ * did. Parameters travel as key/type/value; a D3D12 resource's value is its
+ * object id. */
+#define NPT_TRANSPORT_NGX_INIT     0u
+#define NPT_TRANSPORT_NGX_CREATE   1u
+#define NPT_TRANSPORT_NGX_EVALUATE 2u
+#define NPT_TRANSPORT_NGX_RELEASE  3u
+
+#define NPT_NGX_KEY_LEN    64u
+#define NPT_NGX_MAX_PARAMS 128u
+
+/* Same order as NVSDK_NGX_Parameter's Set overloads. */
+enum npt_ngx_param_type {
+   NPT_NGX_PARAM_VOIDP     = 0,
+   NPT_NGX_PARAM_D3D12_RES = 1,
+   NPT_NGX_PARAM_D3D11_RES = 2,
+   NPT_NGX_PARAM_INT       = 3,
+   NPT_NGX_PARAM_UINT      = 4,
+   NPT_NGX_PARAM_DOUBLE    = 5,
+   NPT_NGX_PARAM_FLOAT     = 6,
+   NPT_NGX_PARAM_U64       = 7,
+};
+
+struct npt_ngx_param {
+   char key[NPT_NGX_KEY_LEN];
+   uint32_t type;
+   uint32_t pad;
+   uint64_t value;
+};
+
+/* header.object_id = the ID3D12Device. */
+struct npt_cmd_ngx_init {
+   struct npt_command_header header;
+   uint64_t app_id;
+   int32_t sdk_version;
+   uint32_t pad;
+};
+
+/* header.object_id = the command list (CREATE, EVALUATE) or the device
+ * (RELEASE). cmd_size covers `count` params only. */
+struct npt_cmd_ngx_feature {
+   struct npt_command_header header;
+   uint64_t handle;
+   int32_t feature;
+   uint32_t count;
+   struct npt_ngx_param params[NPT_NGX_MAX_PARAMS];
+};
+
+/* cmd_return = the NGX result; handle = CREATE's feature handle. */
+struct npt_cmd_ngx_reply {
+   struct npt_reply_header header;
+   uint64_t handle;
 };
 
 #endif /* NPT_TRANSPORT_DEFS_H */

@@ -9,3 +9,5 @@ EXPORTS
     D3D12GetInterface
     D3D12SerializeRootSignature = npt_D3D12SerializeRootSignature
     D3D12SerializeVersionedRootSignature = npt_D3D12SerializeVersionedRootSignature
+    ; Neptune: DLSS through the render server (npt_ngx.c), for a guest NGX core.
+    NptNgx

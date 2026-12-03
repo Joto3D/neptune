@@ -27,6 +27,7 @@
 #endif
 
 #include "util/os_time.h"
+#include "util/os_misc.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -309,6 +310,60 @@ adp3_SetVideoMemoryReservation_override(
    return hr;
 }
 
+/* An adapter identity the game's own environment asks for (NPT_ADAPTER_VENDOR_ID, NPT_ADAPTER_DEVICE_ID; hex or
+ * decimal). A game that starts an NVIDIA-only feature from DXGI's vendor id (HELLDIVERS 2 and DLSS) can be given one
+ * through its launch settings, which reach only its own prefix: the render server is shared by every game, so the
+ * identity cannot live there. Unset, D3DMetal's answer passes through unchanged. */
+static uint32_t
+adp_identity(const char *name)
+{
+   const char *s = os_get_option(name);
+   if (!s || !*s)
+      return 0;
+   unsigned long v = strtoul(s, NULL, 0);
+   return v <= 0xFFFFu ? (uint32_t)v : 0;
+}
+
+#define ADP_APPLY_IDENTITY(desc)                                       \
+   do {                                                                \
+      const uint32_t vendor_ = adp_identity("NPT_ADAPTER_VENDOR_ID");  \
+      const uint32_t device_ = adp_identity("NPT_ADAPTER_DEVICE_ID");  \
+      if (vendor_) (desc)->VendorId = vendor_;                         \
+      if (device_) (desc)->DeviceId = device_;                         \
+   } while (0)
+
+static HRESULT NPT_STDMETHODCALLTYPE
+adp_GetDesc_override(void *self, DXGI_ADAPTER_DESC *pDesc)
+{
+   HRESULT hr = npt_idxgiadapter_default_GetDesc(self, pDesc);
+   if (NPT_SUCCEEDED(hr) && pDesc) ADP_APPLY_IDENTITY(pDesc);
+   return hr;
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+adp1_GetDesc1_override(void *self, DXGI_ADAPTER_DESC1 *pDesc)
+{
+   HRESULT hr = npt_idxgiadapter1_default_GetDesc1(self, pDesc);
+   if (NPT_SUCCEEDED(hr) && pDesc) ADP_APPLY_IDENTITY(pDesc);
+   return hr;
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+adp2_GetDesc2_override(void *self, DXGI_ADAPTER_DESC2 *pDesc)
+{
+   HRESULT hr = npt_idxgiadapter2_default_GetDesc2(self, pDesc);
+   if (NPT_SUCCEEDED(hr) && pDesc) ADP_APPLY_IDENTITY(pDesc);
+   return hr;
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+adp4_GetDesc3_override(void *self, DXGI_ADAPTER_DESC3 *pDesc)
+{
+   HRESULT hr = npt_idxgiadapter4_default_GetDesc3(self, pDesc);
+   if (NPT_SUCCEEDED(hr) && pDesc) ADP_APPLY_IDENTITY(pDesc);
+   return hr;
+}
+
 #define NPT_REGISTER_OVERRIDE_DXGI_ADAPTER4(m, f) \
    NPT_REGISTER_OVERRIDE(idxgiadapter4, m, f)
 #define NPT_REGISTER_OVERRIDE_DXGI_ADAPTER3(m, f) \
@@ -334,6 +389,10 @@ npt_overrides_dxgi_adapter_init(void)
 {
    NPT_REGISTER_OVERRIDE_DXGI_ADAPTER(
       EnumOutputs, adp_EnumOutputs_override);
+   NPT_REGISTER_OVERRIDE_DXGI_ADAPTER(GetDesc, adp_GetDesc_override);
+   NPT_REGISTER_OVERRIDE_DXGI_ADAPTER1(GetDesc1, adp1_GetDesc1_override);
+   NPT_REGISTER_OVERRIDE_DXGI_ADAPTER2(GetDesc2, adp2_GetDesc2_override);
+   NPT_REGISTER_OVERRIDE_DXGI_ADAPTER4(GetDesc3, adp4_GetDesc3_override);
    NPT_REGISTER_OVERRIDE_DXGI_ADAPTER(
       CheckInterfaceSupport, adp_CheckInterfaceSupport_override);
 

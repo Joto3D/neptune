@@ -15,6 +15,7 @@
 #include "npt_event.h"
 #include "npt_feedback.h"
 #include "npt_heap12.h"
+#include "npt_ngx.h"
 #include "npt_resource.h"
 #include "npt_ring.h"
 #include "npt_shared.h"
@@ -883,6 +884,9 @@ npt_transport_dispatch(struct npt_context *ctx,
       break;
    case NPT_TRANSPORT_SUBGROUP_FEEDBACK:
       matched = npt_dispatch_subgroup_feedback(ctx, dec, header, method);
+      break;
+   case NPT_TRANSPORT_SUBGROUP_NGX:
+      matched = npt_dispatch_subgroup_ngx(ctx, dec, enc, header, method);
       break;
    default:
       break;
