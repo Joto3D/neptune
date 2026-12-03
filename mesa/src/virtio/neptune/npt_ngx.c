@@ -220,6 +220,7 @@ enum {
    NPT_FRAMEGEN_CREATE   = 0, /* list: records nothing; makes the feature for width x height */
    NPT_FRAMEGEN_EVALUATE = 1, /* list: records the interpolation; 0 when no DLSS ran since the last one */
    NPT_FRAMEGEN_RELEASE  = 2,
+   NPT_FRAMEGEN_INFO     = 3, /* backbuffer: uint32_t[2] that gets DLSS's render width and height */
 };
 #define NPT_FRAMEGEN_RESET 0x1u
 
@@ -266,7 +267,7 @@ NptFrameGen(uint32_t op, void *list, void *backbuffer, void *out_interpolated,
  * EVALUATE) or any Neptune object of the device (RELEASE). The resources
  * are Neptune ID3D12Resource wrappers; the outputs need unordered access.
  * Returns NPT_NGX_OK, 0 when EVALUATE had nothing new to interpolate from,
- * or the NGX failure. */
+ * or the NGX failure.  INFO needs no list. */
 NPT_DLLEXPORT int
 NptFrameGen(uint32_t op, void *list, void *backbuffer, void *out_interpolated,
             void *out_real, uint32_t width, uint32_t height, uint32_t flags)
@@ -274,6 +275,16 @@ NptFrameGen(uint32_t op, void *list, void *backbuffer, void *out_interpolated,
    static struct npt_ngx_param p[48];
    uint32_t n = 0;
    int r = NPT_NGX_FAIL;
+
+   if (op == NPT_FRAMEGEN_INFO) {
+      if (!backbuffer)
+         return NPT_NGX_FAIL;
+      AcquireSRWLockShared(&last.lock);
+      ((uint32_t *)backbuffer)[0] = last.seq ? last.render_w : 0;
+      ((uint32_t *)backbuffer)[1] = last.seq ? last.render_h : 0;
+      ReleaseSRWLockShared(&last.lock);
+      return NPT_NGX_OK;
+   }
 
    AcquireSRWLockExclusive(&fg.lock);
    switch (op) {

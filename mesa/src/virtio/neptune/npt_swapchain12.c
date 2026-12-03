@@ -88,6 +88,7 @@ typedef int (*PFN_NptFrameGen)(uint32_t op, void *list, void *backbuffer, void *
 #define GSC12_FG_CREATE   0u
 #define GSC12_FG_EVALUATE 1u
 #define GSC12_FG_RELEASE  2u
+#define GSC12_FG_INFO     3u
 #define GSC12_FG_RESET    0x1u
 /* Per-Present lists for frame generation: one more than the frames the
  * latency ring lets run ahead, so a list is never reset while in flight. */
@@ -140,6 +141,15 @@ struct npt_guest_swapchain12 {
       uint32_t slot, stale, failures;
       uint64_t last_present_ns, interval_ns;
    } fg;
+
+   /* Frame-rate stats for an overlay (NPT_FPS_STATS=1, or with frame
+    * generation): see gsc12_stats_present. */
+   struct {
+      bool on;
+      uint64_t since_ns;
+      uint32_t rendered, shown;
+      char path[MAX_PATH];
+   } stats;
 };
 
 static void gsc12_fg_release(struct npt_guest_swapchain12 *s, struct npt_device *dev);
@@ -610,7 +620,7 @@ gsc12_fg_arm(struct npt_guest_swapchain12 *s, uint64_t value, uint64_t *token)
 
 /* Called under present_mutex with the WSI up.  True when it presented. */
 static bool
-gsc12_fg_present(struct npt_guest_swapchain12 *s, UINT SyncInterval)
+gsc12_fg_present(struct npt_guest_swapchain12 *s, UINT SyncInterval, uint32_t *shown)
 {
    struct npt_guest_swapchain_common *c = &s->base;
    if (!s->fg.ready) {
@@ -713,7 +723,62 @@ gsc12_fg_present(struct npt_guest_swapchain12 *s, UINT SyncInterval)
                        show_generated ? NPT_GSC_ENTRY_PACED : 0, pace);
 
    s->image_seq += show_generated ? 2u : 1u;
+   *shown = show_generated ? 2u : 1u;
    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* frame-rate stats                                                    */
+/* ------------------------------------------------------------------ */
+
+/* Twice a second, %USERPROFILE%\neptune-fps.txt gets one line of
+ * key=value pairs: the game's own frames per second (Presents), the frames
+ * per second shown (with generated ones), whether frame generation ran,
+ * and DLSS's render and output sizes.  The prefix's user folder is a plain
+ * folder on the Mac, where a native overlay reads it. */
+static void
+gsc12_stats_present(struct npt_guest_swapchain12 *s, uint32_t shown)
+{
+   struct npt_guest_swapchain_common *c = &s->base;
+   const uint64_t now = npt_profile_now_ns();
+   s->stats.rendered++;
+   s->stats.shown += shown;
+   if (!s->stats.since_ns) {
+      s->stats.since_ns = now;
+      return;
+   }
+   const uint64_t span = now - s->stats.since_ns;
+   if (span < 500000000ull)
+      return;
+   if (!s->stats.path[0]) {
+      DWORD n = GetEnvironmentVariableA("USERPROFILE", s->stats.path, MAX_PATH - 20);
+      if (!n || n >= MAX_PATH - 20) {
+         s->stats.on = false;
+         return;
+      }
+      strcat(s->stats.path, "\\neptune-fps.txt");
+   }
+   uint32_t render[2] = { 0, 0 };
+   if (s->fg.fn || (s->fg.fn = (PFN_NptFrameGen)(void *)GetProcAddress(GetModuleHandleA("d3d12.dll"), "NptFrameGen")))
+      s->fg.fn(GSC12_FG_INFO, NULL, render, NULL, NULL, 0, 0, 0);
+   const double secs = (double)span / 1e9;
+   char line[256];
+   int len = snprintf(line, sizeof line,
+                      "rendered=%.1f shown=%.1f framegen=%d render=%ux%u output=%ux%u time=%llu\n",
+                      s->stats.rendered / secs, s->stats.shown / secs,
+                      s->fg.ready && !s->fg.failed && s->stats.shown > s->stats.rendered,
+                      render[0], render[1], c->desc.Width, c->desc.Height,
+                      (unsigned long long)(now / 1000000u));
+   HANDLE f = CreateFileA(s->stats.path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+   if (f != INVALID_HANDLE_VALUE) {
+      DWORD written;
+      WriteFile(f, line, (DWORD)len, &written, NULL);
+      CloseHandle(f);
+   }
+   s->stats.since_ns = now;
+   s->stats.rendered = 0;
+   s->stats.shown = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -762,7 +827,8 @@ gsc12_present_common(void *self, UINT SyncInterval, UINT Flags)
    npt_gsc_backpressure_wait(c);
    if (prof) t1 = npt_profile_now_ns();
 
-   if (s->fg.wanted && !s->fg.failed && gsc12_fg_present(s, SyncInterval)) {
+   uint32_t shown = 1;
+   if (s->fg.wanted && !s->fg.failed && gsc12_fg_present(s, SyncInterval, &shown)) {
       if (prof) t2 = npt_profile_now_ns();
       goto presented;
    }
@@ -812,6 +878,8 @@ gsc12_present_common(void *self, UINT SyncInterval, UINT Flags)
    npt_gsc_wsi_push(c, img, wait_fence_fd, token, SyncInterval);
 
 presented:
+   if (s->stats.on)
+      gsc12_stats_present(s, shown);
    c->present_count++;
    npt_profile_present_marker();
    if (prof) {
@@ -1191,6 +1259,8 @@ npt_guest_swapchain12_create(void *queue_unknown,
    {
       const char *fg = os_get_option("NPT_FRAMEGEN");
       s->fg.wanted = fg && fg[0] == '1';
+      const char *stats = os_get_option("NPT_FPS_STATS");
+      s->stats.on = s->fg.wanted || (stats && stats[0] == '1');
       if (s->fg.wanted)
          npt_log("guest swapchain12: frame generation requested (NPT_FRAMEGEN=1)");
    }
